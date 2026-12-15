@@ -1,13 +1,16 @@
 package dev.aniclock;
 
 import android.app.KeyguardManager;
+import android.appwidget.AppWidgetHostView;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
@@ -23,12 +26,14 @@ import android.text.SpannedString;
 import android.text.format.DateFormat;
 import android.text.style.ReplacementSpan;
 import android.util.Log;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.widget.TextView;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashSet;
@@ -69,6 +74,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
 
     private static final Pattern TIME = Pattern.compile(
             "\\s*(\\d{1,2})\\s*[:\uFF1A]\\s*\\d{2}(\\s*[:\uFF1A]\\s*\\d{2})?\\s*([AaPp]\\.?[Mm]\\.?|\u4E0A\u5348|\u4E0B\u5348)?\\s*");
+    private static final Pattern STACKED_TIME = Pattern.compile("\\s*\\d{1,2}\\s*[\\r\\n]+\\s*\\d{2}\\s*");
     private static final Pattern DIGITS = Pattern.compile("\\s*\\d{1,2}\\s*");
     private static final float MIN_TEXT_DP = 24f, MARGIN_DP = 16f, WIDGET_GAP_DP = 8f;
     /** Class names (CamelCase) and resource ids (snake_case) of date views. */
@@ -97,6 +103,12 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private static volatile boolean broken;
     /** Set once the OriginOS lock screen was seen; generic AOSP hosts then stay passive. */
     private static volatile boolean vendorSeen;
+    /** OriginOS 6 integration AOD state reported by KeyguardAodRepoImpl (package-private for tests). */
+    static volatile boolean inAod;
+    /** NightPearl positions AOD date glyphs ~5dp below timeRealRect.bottom on its own. */
+    private static final float NIGHTPEARL_BUILTIN_GAP_DP = 5f;
+    private static final float DEFAULT_TOP_DATE_GAP_DP = 14f;
+    private static final float MIN_TOP_DATE_GAP_DP = 8f, MAX_TOP_DATE_GAP_DP = 36f;
     /** Set by HookEntry once View.draw and ViewGroup.dispatchDraw are hooked: hidden dates are then not drawn at all. */
     static volatile boolean drawHooked;
     /** Guards the draw-time state below: the draw hook may also run off the main thread (snapshots). */
@@ -128,10 +140,22 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Drawable.Callback spanCallback = new Drawable.Callback() {
         @Override public void invalidateDrawable(Drawable who) {
-            if (!targets.isEmpty()) {
-                TextView primary = targets.get(0);
-                if (primary.isAttachedToWindow()) primary.invalidate();
-            }
+            TextView primary = basePrimary != null ? basePrimary : (!targets.isEmpty() ? targets.get(0) : null);
+            if (primary != null && primary.isAttachedToWindow()) primary.invalidate();
+        }
+
+        @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
+            main.postAtTime(what, when);
+        }
+
+        @Override public void unscheduleDrawable(Drawable who, Runnable what) {
+            main.removeCallbacks(what);
+        }
+    };
+    private final Drawable.Callback dofSpanCallback = new Drawable.Callback() {
+        @Override public void invalidateDrawable(Drawable who) {
+            TextView primary = dofPrimary;
+            if (primary != null && primary.isAttachedToWindow()) primary.invalidate();
         }
 
         @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
@@ -166,6 +190,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         }
     };
     private final List<TextView> targets = new ArrayList<>();
+    private TextView basePrimary, dofPrimary;
     private final List<View> dates = new ArrayList<>();
     private final WeakHashMap<View, Float> savedAlpha = new WeakHashMap<>();
     /** Draw hook mode: the dates of this lock screen are not drawn while this is true. */
@@ -174,13 +199,16 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private long lastClockSeen;
     /** Views below the clock moved down via topMargin: {system base topMargin, our added shift}. */
     private final WeakHashMap<View, int[]> pushed = new WeakHashMap<>();
+    /** OriginOS 7 WidgetContainer / AppWidgetHostView wrappers moved via translationY: {base, shift}. */
+    private final WeakHashMap<View, float[]> pushedTranslation = new WeakHashMap<>();
     private int push;
     private final Matrix stockMatrix = new Matrix();
     private final RectF tmp = new RectF();
+    private final RectF cellScratch = new RectF();
     private final RectF clockBounds = new RectF();
     private ViewTreeObserver observer;
     private String kind = "";
-    private DigitSet set;
+    private DigitSet set, dofSet;
     private int setStyle = -1;
     private int loadGeneration;
     private boolean attached, active, loadFailed, receiverOn;
@@ -284,6 +312,10 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
             set.release();
             set = null;
         }
+        if (dofSet != null) {
+            dofSet.release();
+            dofSet = null;
+        }
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -365,6 +397,10 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
             set.setTint(cfg.tint, cfg.tintColor);
             set.setRunning(active && shown && awake);
         }
+        if (dofSet != null) {
+            dofSet.setTint(cfg.tint, cfg.tintColor);
+            dofSet.setRunning(active && shown && awake && dofPrimary != null);
+        }
     }
 
     /** Right after a layout pass (e.g. the lock screen was re-inflated on screen on): hide before the first frame. */
@@ -443,10 +479,15 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         final String apk = modulePath;
         final android.content.Context ctx = host.getContext();
         LOADER.execute(() -> {
-            DigitSet.Source src = apk != null ? ModuleAssets.ofApk(apk) : packageAssets(ctx);
-            final DigitSet loaded = src == null ? null : DigitSet.load(src, style);
+            DigitSet loaded = apk != null ? DigitSet.load(ModuleAssets.ofApk(apk), style) : null;
+            if (loaded == null || !loaded.isComplete()) {
+                if (loaded != null) loaded.release();
+                DigitSet.Source fallback = packageAssets(ctx);
+                loaded = fallback == null ? null : DigitSet.load(fallback, style);
+            }
+            final DigitSet result = loaded;
             main.post(() -> guard(() -> {
-                if (loaded == null) {
+                if (result == null) {
                     loadedGlyphs = 0;
                     if (generation == loadGeneration && set == null) {
                         loadFailed = true;
@@ -455,62 +496,62 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
                     return;
                 }
                 if (generation != loadGeneration || !attached) {
-                    loaded.release();
+                    result.release();
                     return;
                 }
                 if (set != null) set.release();
-                set = loaded;
+                if (dofSet != null) dofSet.release();
+                set = result;
+                dofSet = result.isComplete() ? result.duplicate() : null;
                 loadFailed = false;
-                loadedGlyphs = loaded.size();
+                loadedGlyphs = result.size();
                 set.setCallback(spanCallback);
+                if (dofSet != null) dofSet.setCallback(dofSpanCallback);
                 tick();
                 applyAllSpans(ConfigStore.get(), true);
             }));
         });
     }
 
-    /** Fallback when LSPosed did not give the module path: the installed app's assets. */
+    /** Fallback when LSPosed did not give the module path (or APK read failed): the installed app's assets. */
     private static DigitSet.Source packageAssets(android.content.Context c) {
-        try {
-            return ModuleAssets.of(c.createPackageContext("dev.aniclock", 0).getAssets());
-        } catch (Throwable t) {
-            Log.w(TAG, "module assets unavailable", t);
-            return null;
+        for (String pkg : new String[]{BuildConfig.APPLICATION_ID, "dev.aniclock"}) {
+            try {
+                return ModuleAssets.of(c.createPackageContext(pkg, 0).getAssets());
+            } catch (Throwable ignored) { }
         }
+        Log.w(TAG, "module assets unavailable");
+        return null;
     }
 
     // ------------------------------------------------------------------ detection
 
     private void scan(Config cfg) {
-        List<TextView> times = new ArrayList<>(), digits = new ArrayList<>();
-        walk(host, 0, times, digits);
+        List<TextView> baseTimes = new ArrayList<>(), baseDigits = new ArrayList<>();
+        List<TextView> dofTimes = new ArrayList<>(), dofDigits = new ArrayList<>();
+        walk(host, 0, false, baseTimes, baseDigits, dofTimes, dofDigits);
 
-        List<TextView> found = new ArrayList<>();
-        String foundKind = "";
-        TextView best = null;
-        for (TextView t : times) {
-            if (best == null || t.getTextSize() > best.getTextSize()) best = t;
-        }
-        if (best != null) {
-            found.add(best);
-            foundKind = KIND_TIME;
-        } else if (digits.size() >= 2) {
-            float max = 0;
-            for (TextView t : digits) max = Math.max(max, t.getTextSize());
-            for (TextView t : digits) {
-                if (t.getTextSize() >= max * 0.8f && found.size() < 4) found.add(t);
-            }
-            if (found.size() >= 2) foundKind = KIND_DIGITS;
-            else found.clear();
-        }
+        List<TextView> baseFound = new ArrayList<>(), dofFound = new ArrayList<>();
+        String baseKind = pickLayer(baseTimes, baseDigits, baseFound);
+        String dofKind = pickLayer(dofTimes, dofDigits, dofFound);
+
+        List<TextView> found = new ArrayList<>(baseFound.size() + dofFound.size());
+        found.addAll(baseFound);
+        found.addAll(dofFound);
+        TextView nextBasePrimary = baseFound.isEmpty() ? null : baseFound.get(0);
+        TextView nextDofPrimary = dofFound.isEmpty() ? null : dofFound.get(0);
+        String foundKind = !baseKind.isEmpty() ? baseKind : dofKind;
+
         int missLimit = SystemClock.uptimeMillis() < transitionScanUntil ? Integer.MAX_VALUE : MISSES_BEFORE_RELEASE;
         if (found.isEmpty() && !targets.isEmpty() && ++misses < missLimit && stillThere()) {
             return;    // e.g. the clock text is being animated; keep it hidden for now
         }
         if (!found.isEmpty()) misses = 0;
-        if (!found.equals(targets)) {
+        if (!found.equals(targets) || nextBasePrimary != basePrimary || nextDofPrimary != dofPrimary) {
             releaseClock();     // the dates are sorted out by updateDates below
             targets.addAll(found);
+            basePrimary = nextBasePrimary;
+            dofPrimary = nextDofPrimary;
             kind = foundKind;
             claim(targets);
             synchronized (TRACKED) {
@@ -523,28 +564,103 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         diagnostics = describe();
     }
 
+    /** Picks the primary and partner clock views within a single layer (base or DOF). */
+    private String pickLayer(List<TextView> times, List<TextView> digits, List<TextView> out) {
+        TextView best = null;
+        boolean bestVisible = false;
+        for (TextView t : times) {
+            boolean vis = effectiveAlpha(t) > 0.01f;
+            if (best == null || (vis && !bestVisible) || (vis == bestVisible && t.getTextSize() > best.getTextSize())) {
+                best = t;
+                bestVisible = vis;
+            }
+        }
+        if (best != null) {
+            out.add(best);
+            return KIND_TIME;
+        }
+        if (digits.size() >= 2) {
+            List<TextView> pool = new ArrayList<>(digits.size());
+            for (TextView t : digits) {
+                if (effectiveAlpha(t) > 0.01f) pool.add(t);
+            }
+            if (pool.size() < 2) pool = digits;
+            float max = 0;
+            for (TextView t : pool) max = Math.max(max, t.getTextSize());
+            for (TextView t : pool) {
+                if (t.getTextSize() >= max * 0.8f && out.size() < 4) out.add(t);
+            }
+            if (out.size() >= 2) return KIND_DIGITS;
+            out.clear();
+        }
+        return "";
+    }
+
+    private float effectiveAlpha(View v) {
+        float a = 1f;
+        View cur = v;
+        while (cur != null) {
+            a *= cur.getAlpha();
+            if (a <= 0.001f || cur == host) break;
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return a;
+    }
+
+    private static boolean isDofContainer(View v) {
+        String id = idName(v).toLowerCase(Locale.ROOT);
+        return "time_container_deep".equals(id) || id.endsWith("_dof") || id.contains("container_deep");
+    }
+
+    private static boolean matchesTime(CharSequence s) {
+        return TIME.matcher(s).matches() || STACKED_TIME.matcher(s).matches();
+    }
+
     private boolean stillThere() {
         for (TextView t : targets) if (!t.isAttachedToWindow()) return false;
         return true;
     }
 
-    private void walk(View v, int depth, List<TextView> times, List<TextView> digits) {
+    private void walk(View v, int depth, boolean inDof,
+            List<TextView> baseTimes, List<TextView> baseDigits,
+            List<TextView> dofTimes, List<TextView> dofDigits) {
         if (v.getVisibility() != View.VISIBLE || depth > 40) return;
         if (v != host && claimedByOther(v)) return;
         if (isNotification(v)) return;
+        boolean dof = inDof || (v != host && isDofContainer(v));
         if (v instanceof TextView) {
             TextView t = (TextView) v;
-            CharSequence s = t.getText();
+            CharSequence raw = t.getText();
+            CharSequence s = raw instanceof Spanned ? originalSource(raw) : raw;
             if (s != null && s.length() <= 16 && t.getTextSize() / density >= MIN_TEXT_DP) {
-                if (TIME.matcher(s).matches()) times.add(t);
+                List<TextView> times = dof ? dofTimes : baseTimes;
+                List<TextView> digits = dof ? dofDigits : baseDigits;
+                if (matchesTime(s)) times.add(t);
                 else if (DIGITS.matcher(s).matches()) digits.add(t);
             }
             return;
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) walk(g.getChildAt(i), depth + 1, times, digits);
+            for (int i = 0; i < g.getChildCount(); i++) {
+                walk(g.getChildAt(i), depth + 1, dof, baseTimes, baseDigits, dofTimes, dofDigits);
+            }
         }
+    }
+
+    private TextView activePrimary() {
+        if (basePrimary != null && basePrimary.isAttachedToWindow()
+                && basePrimary.getVisibility() == View.VISIBLE && effectiveAlpha(basePrimary) > 0.01f) {
+            return basePrimary;
+        }
+        if (dofPrimary != null && dofPrimary.isAttachedToWindow()
+                && dofPrimary.getVisibility() == View.VISIBLE && effectiveAlpha(dofPrimary) > 0.01f) {
+            return dofPrimary;
+        }
+        if (basePrimary != null) return basePrimary;
+        if (dofPrimary != null) return dofPrimary;
+        return targets.isEmpty() ? null : targets.get(0);
     }
 
     private static boolean isNotification(View v) {
@@ -837,8 +953,8 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     }
 
     private String describe() {
-        if (targets.isEmpty()) return "";
-        TextView v = targets.get(0);
+        TextView v = activePrimary();
+        if (v == null) return "";
         int size = Math.round(v.getTextSize() / density);
         return clean(kind) + "|" + clean(v.getClass().getName()) + "|" + clean(idName(v)) + "|"
                 + clean(String.valueOf(v.getText())) + "|" + size + "|" + targets.size() + "|" + (ConfigStore.get().hideDate ? dates.size() : 0)
@@ -895,6 +1011,8 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         if (!targets.isEmpty()) diagnostics = "";
         releasePushed();
         targets.clear();
+        basePrimary = null;
+        dofPrimary = null;
         misses = 0;
         kind = "";
         active = false;
@@ -961,6 +1079,10 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
             if (stock) {
                 int[] p = pushed.get(cur);
                 if (p != null && p[1] != 0) r.offset(0f, -p[1]);
+                float[] tr = pushedTranslation.get(cur);
+                if (tr != null && Math.abs(cur.getTranslationY() - tr[0] - tr[1]) < 0.5f) {
+                    r.offset(0f, -tr[1]);
+                }
             }
             ViewParent p = cur.getParent();
             if (!(p instanceof View)) return false;
@@ -973,13 +1095,158 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
 
     // ------------------------------------------------------------------ widget adaptation (topMargin)
 
+    static void onAodStateChanged(boolean aod) {
+        if (inAod == aod) return;
+        inAod = aod;
+        if (!inAod) {
+            List<ClockController> controllers;
+            synchronized (HOSTS) {
+                controllers = new ArrayList<>(HOSTS.values());
+            }
+            for (ClockController c : controllers) {
+                if (c == null || !c.attached) continue;
+                c.main.post(() -> c.guard(() -> {
+                    c.widgetsDirty = true;
+                    c.updateWidgetPush();
+                }));
+            }
+        }
+    }
+
+    private static boolean isKeyguardOsView(View v) {
+        return v != null && v.getClass().getName().endsWith(".KeyguardOsView");
+    }
+
+    private boolean isIntegrationAodMode() {
+        if (inAod) return true;
+        if (!isKeyguardOsView(host)) return false;
+        try {
+            Display d = host.getDisplay();
+            if (d != null) {
+                int st = d.getState();
+                if (st == Display.STATE_DOZE || st == Display.STATE_DOZE_SUSPEND || st == Display.STATE_OFF) {
+                    return true;
+                }
+            }
+            if (!interactive()) return true;
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    static boolean isAodView(View v) {
+        String className = v.getClass().getName().toLowerCase(Locale.ROOT);
+        if (className.contains("aod") || className.contains("nightpearl")) return true;
+        int id = v.getId();
+        if (id != View.NO_ID && (id >>> 24) != 0) {
+            try {
+                Resources res = v.getResources();
+                if (res != null) {
+                    String pkg = res.getResourcePackageName(id);
+                    if (pkg != null && pkg.toLowerCase(Locale.ROOT).contains("aod")) return true;
+                    String entry = res.getResourceEntryName(id);
+                    if (entry != null && entry.toLowerCase(Locale.ROOT).contains("aod")) return true;
+                }
+            } catch (Throwable ignored) { }
+        }
+        return false;
+    }
+
+    /**
+     * Adjusts the AOD clock bounding rect reported by OriginOS 6 state binders (S1/S2/S3) when AniClock's
+     * {@link AniSpan} is active on {@code hourView}: strips any empty {@link BlankSpan} minute views or
+     * lock-screen widgets inside {@code time_view}, and gives the AOD date below the clock the same visual
+     * gap as the date above the clock on the lock screen.
+     */
+    static Rect trimAodTimeRect(Rect rect, Object component) {
+        if (rect == null || component == null || rect.height() <= 0) return null;
+        TextView hourView = invokeTextViewGetter(component, "getHourView");
+        if (hourView == null) hourView = invokeTextViewGetter(component, "getHourTextView");
+        if (hourView == null) hourView = invokeTextViewGetter(component, "getMHourTextView");
+        if (hourView == null || hourView.getHeight() <= 0) return null;
+        CharSequence raw = hourView.getText();
+        if (!(raw instanceof Spanned)) return null;
+        AniSpan[] spans = ((Spanned) raw).getSpans(0, raw.length(), AniSpan.class);
+        if (spans.length == 0) return null;
+
+        float aodScale = invokeFloatGetter(component, "getAodScaleFactor", 0.97f);
+        if (aodScale <= 0f) aodScale = 0.97f;
+
+        float aniBottom = aniBottomInView(hourView, spans[0]);
+        if (aniBottom <= 0f) aniBottom = hourView.getHeight();
+        float spanHeight = spans[0].scaledHeight(hourView.getPaint());
+        float aniTop = Math.max(0f, aniBottom - spanHeight);
+        float density = hourView.getResources().getDisplayMetrics().density;
+        float topGapPx = measureTopDateGapPx(component, hourView, aniTop, density);
+        float extraBelowPx = Math.max(0f, topGapPx * aodScale - NIGHTPEARL_BUILTIN_GAP_DP * density);
+        int targetBottom = Math.round(rect.top + aniBottom * aodScale + extraBelowPx);
+        if (targetBottom <= rect.top || targetBottom == rect.bottom) return null;
+        return new Rect(rect.left, rect.top, rect.right, targetBottom);
+    }
+
+    static float measureTopDateGapPx(Object component, TextView hourView, float clockTopInHourView, float density) {
+        float fallback = DEFAULT_TOP_DATE_GAP_DP * density;
+        ViewParent clockParent = hourView.getParent();
+        if (!(clockParent instanceof View)) return fallback;
+        TextView dateView = invokeTextViewGetter(component, "getDateView");
+        if (dateView == null || dateView.getHeight() <= 0) {
+            dateView = invokeTextViewGetter(component, "getWeekView");
+        }
+        if (dateView == null || dateView.getHeight() <= 0) return fallback;
+        int yInParent = dateView.getTop();
+        ViewParent p = dateView.getParent();
+        while (p instanceof View && p != clockParent) {
+            yInParent += ((View) p).getTop();
+            p = p.getParent();
+        }
+        if (p != clockParent) return fallback;
+        int base = dateView.getBaseline();
+        float dateBottomInParent = yInParent + (base > 0 ? base : dateView.getHeight());
+        float clockTopInParent = hourView.getTop() + clockTopInHourView;
+        float gap = clockTopInParent - dateBottomInParent;
+        if (gap <= 0f) return fallback;
+        return Math.max(MIN_TOP_DATE_GAP_DP * density, Math.min(MAX_TOP_DATE_GAP_DP * density, gap));
+    }
+
+    private static float aniBottomInView(TextView tv, AniSpan span) {
+        Layout layout = tv.getLayout();
+        if (layout == null || layout.getLineCount() <= 0) return -1f;
+        int padTop = tv.getExtendedPaddingTop();
+        int avail = tv.getHeight() - padTop - tv.getExtendedPaddingBottom();
+        int vg = tv.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
+        int vOff = vg == Gravity.BOTTOM ? avail - layout.getHeight()
+                : vg == Gravity.CENTER_VERTICAL ? (avail - layout.getHeight()) / 2 : 0;
+        float origin = padTop + Math.max(0, vOff) - tv.getScrollY() - layout.getLineTop(0);
+        int off = Math.round(span.offsetDp * span.controller.density);
+        return origin + layout.getLineBaseline(0) + (off < 0 ? off : 0f);
+    }
+
+    private static TextView invokeTextViewGetter(Object target, String name) {
+        try {
+            Object v = target.getClass().getMethod(name).invoke(target);
+            return v instanceof TextView ? (TextView) v : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static float invokeFloatGetter(Object target, String name, float fallback) {
+        try {
+            Object v = target.getClass().getMethod(name).invoke(target);
+            return v instanceof Number ? ((Number) v).floatValue() : fallback;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
     private void updateWidgetPush() {
         if (!active || set == null || targets.isEmpty()) {
             releasePushed();
             return;
         }
-        TextView primary = targets.get(0);
-        if (!primary.isAttachedToWindow() || primary.getVisibility() != View.VISIBLE || primary.getWidth() <= 0) {
+        // Freeze widget margins during Integration AOD so lock-screen widgets fade out in place without jumping.
+        if (isIntegrationAodMode()) return;
+        TextView primary = activePrimary();
+        if (primary == null || !primary.isAttachedToWindow() || primary.getVisibility() != View.VISIBLE || primary.getWidth() <= 0) {
             return;
         }
         clockBounds.set(0f, 0f, primary.getWidth(), primary.getHeight());
@@ -998,20 +1265,40 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
                 View v = staleWidgets.get(i);
                 unpush(v, pushed.remove(v));
             }
+            staleWidgets.clear();
+            for (View v : pushedTranslation.keySet()) {
+                if (!widgetList.contains(v)) staleWidgets.add(v);
+            }
+            for (int i = 0; i < staleWidgets.size(); i++) {
+                View v = staleWidgets.get(i);
+                unpushTranslation(v, pushedTranslation.remove(v));
+            }
             for (int i = 0; i < widgetList.size(); i++) {
                 View v = widgetList.get(i);
+                if (isWidgetWrapper(v)) continue;
                 if (!pushed.containsKey(v) && v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
                     int base = ((ViewGroup.MarginLayoutParams) v.getLayoutParams()).topMargin;
                     pushed.put(v, new int[]{base, 0});
                 }
             }
         }
+        float gap = WIDGET_GAP_DP * density;
+        for (int i = 0; i < widgetList.size(); i++) {
+            View v = widgetList.get(i);
+            if (v == null || !isWidgetWrapper(v)) continue;
+            if (!v.isAttachedToWindow() || v.getVisibility() != View.VISIBLE) continue;
+            tmp.setEmpty();
+            collectWidgetBounds(v, tmp, cellScratch);
+            if (tmp.isEmpty()) continue;
+            float shift = Math.max(0f, clockBounds.bottom + gap - tmp.top);
+            if (shift > 0.5f) pushByTranslation(v, shift);
+            else unpushTranslation(v, pushedTranslation.remove(v));
+        }
         if (pushed.isEmpty()) {
             push = 0;
             return;
         }
         float needed = 0f;
-        float gap = WIDGET_GAP_DP * density;
         for (Map.Entry<View, int[]> e : pushed.entrySet()) {
             View v = e.getKey();
             if (v == null || !v.isAttachedToWindow() || v.getVisibility() != View.VISIBLE) continue;
@@ -1023,19 +1310,77 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         applyPush(Math.max(0, Math.round(needed)));
     }
 
+    private static boolean isWidgetWrapper(View v) {
+        if (v instanceof AppWidgetHostView) return true;
+        String simple = v.getClass().getSimpleName();
+        if ("WidgetContainer".equals(simple) || "InfoWidgetContainer".equals(simple)) return true;
+        return "keyguard_widget_container".equals(idName(v));
+    }
+
+    private void collectWidgetBounds(View v, RectF out, RectF scratch) {
+        if (v.getVisibility() != View.VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0) return;
+        collectAppWidgetBounds(v, out, scratch);
+        if (!out.isEmpty()) return;
+        scratch.set(v.getPaddingLeft(), v.getPaddingTop(),
+                v.getWidth() - v.getPaddingRight(), v.getHeight() - v.getPaddingBottom());
+        if (scratch.isEmpty()) scratch.set(0f, 0f, v.getWidth(), v.getHeight());
+        if (!scratch.isEmpty() && mapToHost(v, scratch, true)) out.union(scratch);
+    }
+
+    private void collectAppWidgetBounds(View v, RectF out, RectF scratch) {
+        if (v.getVisibility() != View.VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0) return;
+        if (v instanceof AppWidgetHostView) {
+            scratch.set(v.getPaddingLeft(), v.getPaddingTop(),
+                    v.getWidth() - v.getPaddingRight(), v.getHeight() - v.getPaddingBottom());
+            if (scratch.isEmpty()) scratch.set(0f, 0f, v.getWidth(), v.getHeight());
+            if (!scratch.isEmpty() && mapToHost(v, scratch, true)) out.union(scratch);
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectAppWidgetBounds(g.getChildAt(i), out, scratch);
+        }
+    }
+
+    private void pushByTranslation(View v, float shift) {
+        float[] state = pushedTranslation.get(v);
+        float current = v.getTranslationY();
+        float base = state != null && Math.abs(current - state[0] - state[1]) < 0.5f ? state[0] : current;
+        pushedTranslation.put(v, new float[]{base, shift});
+        if (Math.abs(current - base - shift) > 0.5f) v.setTranslationY(base + shift);
+    }
+
+    private static void unpushTranslation(View v, float[] state) {
+        if (v == null || state == null) return;
+        if (Math.abs(v.getTranslationY() - state[0] - state[1]) < 0.5f) {
+            v.setTranslationY(state[0]);
+        }
+    }
+
     private void findBelow(View v, int depth, RectF clock, List<View> out) {
         if (v.getVisibility() != View.VISIBLE || depth > 40) return;
         if (v != host && claimedByOther(v)) return;
         if (isNotification(v)) return;
+        if (v != host && isAodView(v)) return;
         if (v instanceof TextView && targets.contains(v)) return;
         if (ConfigStore.get().hideDate && dates.contains(v)) return;
         if (v != host && !containsTarget(v) && !(ConfigStore.get().hideDate && containsDate(v))) {
+            float h = host.getHeight();
+            float minTop = clock.top + Math.min(clock.height() * 0.25f, 36f * density) - PUSH_TOLERANCE_DP * density;
+            if (isWidgetWrapper(v)) {
+                tmp.setEmpty();
+                collectWidgetBounds(v, tmp, cellScratch);
+                if (!tmp.isEmpty() && tmp.right > clock.left && tmp.left < clock.right
+                        && tmp.bottom > clock.top && tmp.top < PUSH_MAX_TOP * h) {
+                    out.add(v);
+                }
+                return;
+            }
             tmp.set(0f, 0f, v.getWidth(), v.getHeight());
             if (!mapToHost(v, tmp, true)) return;
             if (tmp.width() <= 0f || tmp.height() <= 0f) return;
             if (tmp.right <= clock.left || tmp.left >= clock.right || tmp.bottom <= clock.top) return;
-            float h = host.getHeight();
-            if (tmp.top >= clock.top + clock.height() * 0.35f - PUSH_TOLERANCE_DP * density) {
+            if (tmp.top >= minTop) {
                 if (tmp.top >= PUSH_MAX_TOP * h) return;
                 if (tmp.bottom <= PUSH_MAX_BOTTOM * h) {
                     out.add(v);
@@ -1082,10 +1427,74 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private void releasePushed() {
         for (Map.Entry<View, int[]> e : pushed.entrySet()) unpush(e.getKey(), e.getValue());
         pushed.clear();
+        for (Map.Entry<View, float[]> e : pushedTranslation.entrySet()) unpushTranslation(e.getKey(), e.getValue());
+        pushedTranslation.clear();
         widgetList.clear();
         staleWidgets.clear();
         widgetsDirty = true;
         push = 0;
+    }
+
+    // ------------------------------------------------------------------ OriginOS 7 material compatibility
+
+    private static final WeakHashMap<Class<?>, MaterialMethods> MATERIAL_METHODS = new WeakHashMap<>();
+
+    private static final class MaterialMethods {
+        final Method clearMaterial, clearLiquidGlass, setRimLight, setDamageHwLayer;
+
+        MaterialMethods(Class<?> cls) {
+            clearMaterial = findMethod(cls, "clearMaterial");
+            clearLiquidGlass = findMethod(cls, "clearLiquidGlassEffect");
+            setRimLight = findMethod(cls, "setLiquidGlassRimLight", int.class);
+            setDamageHwLayer = findMethod(cls, "setMaterialDamageHardwareLayer", boolean.class);
+        }
+
+        private static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+            try {
+                Method m = cls.getMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    static boolean isTrackedPrimary(TextView view) {
+        if (broken || view == null) return false;
+        ClockController c;
+        synchronized (TRACKED) {
+            c = TRACKED.get(view);
+        }
+        return c != null && c.attached && c.active && (view == c.basePrimary || view == c.dofPrimary);
+    }
+
+    /**
+     * Clears OriginOS 7's native Vivo blur / vibrancy / Liquid Glass material from an AniClock-owned TextView.
+     * Those RenderNode material passes intercept hardware canvas drawing and leave {@link AnimatedImageDrawable}
+     * spans completely blank on OriginOS 7.
+     */
+    static void clearOriginOsMaterial(View view) {
+        if (view == null) return;
+        MaterialMethods mm;
+        synchronized (MATERIAL_METHODS) {
+            Class<?> cls = view.getClass();
+            mm = MATERIAL_METHODS.get(cls);
+            if (mm == null) {
+                mm = new MaterialMethods(cls);
+                MATERIAL_METHODS.put(cls, mm);
+            }
+        }
+        try { if (mm.clearMaterial != null) mm.clearMaterial.invoke(view); } catch (Throwable ignored) { }
+        try { if (mm.clearLiquidGlass != null) mm.clearLiquidGlass.invoke(view); } catch (Throwable ignored) { }
+        try { if (mm.setRimLight != null) mm.setRimLight.invoke(view, 0); } catch (Throwable ignored) { }
+        try { if (mm.setDamageHwLayer != null) mm.setDamageHwLayer.invoke(view, Boolean.FALSE); } catch (Throwable ignored) { }
+        if (view instanceof TextView) {
+            TextView tv = (TextView) view;
+            if (tv.getShadowRadius() != 0f || tv.getShadowColor() != 0) {
+                tv.setShadowLayer(0f, 0f, 0f, 0);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ inline ReplacementSpan rendering
@@ -1103,8 +1512,9 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
                 return;
             }
             Config cfg = ConfigStore.get();
-            boolean primary = !c.targets.isEmpty() && c.targets.get(0) == view;
-            c.applySpansToView(view, cfg, primary, false);
+            boolean isBase = view == c.basePrimary;
+            boolean isDof = view == c.dofPrimary;
+            c.applySpansToView(view, cfg, isBase || isDof, isDof, false);
         });
     }
 
@@ -1112,16 +1522,21 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         if (set == null || targets.isEmpty()) return;
         if (text.isEmpty()) text = timeText(cfg);
         for (int i = 0; i < targets.size(); i++) {
-            applySpansToView(targets.get(i), cfg, i == 0, force);
+            TextView v = targets.get(i);
+            boolean isBase = v == basePrimary;
+            boolean isDof = v == dofPrimary;
+            applySpansToView(v, cfg, isBase || isDof, isDof, force);
         }
     }
 
-    private void applySpansToView(TextView view, Config cfg, boolean primary, boolean force) {
+    private void applySpansToView(TextView view, Config cfg, boolean primary, boolean dofLayer, boolean force) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post(() -> applySpansToView(view, cfg, primary, force));
+            main.post(() -> applySpansToView(view, cfg, primary, dofLayer, force));
             return;
         }
-        if (set == null || !view.isAttachedToWindow()) return;
+        DigitSet activeSet = dofLayer && dofSet != null ? dofSet : set;
+        if (activeSet == null || !view.isAttachedToWindow()) return;
+        if (primary) clearOriginOsMaterial(view);
         CharSequence current = view.getText();
         if (current == null || current.length() == 0) return;
         CharSequence original = originalSource(current);
@@ -1132,7 +1547,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
                 if (!primary && old[0] instanceof BlankSpan) return;
                 if (primary && old[0] instanceof AniSpan) {
                     AniSpan s = (AniSpan) old[0];
-                    if (s.matches(set, display, cfg)) return;
+                    if (s.matches(activeSet, display, cfg)) return;
                 }
             }
         }
@@ -1149,7 +1564,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
             }
         }
         OwnSpan span = primary
-                ? new AniSpan(original, this, view, set, display, cfg.sizePct, cfg.spacingPct, cfg.offsetDp)
+                ? new AniSpan(original, this, view, activeSet, display, cfg.sizePct, cfg.spacingPct, cfg.offsetDp)
                 : new BlankSpan(original);
         spanned.setSpan(span, 0, spanned.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         setTextSafe(view, spanned);

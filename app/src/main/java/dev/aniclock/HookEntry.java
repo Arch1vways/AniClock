@@ -1,20 +1,23 @@
 package dev.aniclock;
 
 import android.graphics.Canvas;
+import android.graphics.Rect;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
-import java.util.Collections;
-import java.util.Set;
-import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedInterface.Hooker;
@@ -32,9 +35,36 @@ public final class HookEntry extends XposedModule {
     private static final String VIVO_KEYGUARD =
             "com.vivo.systemuiplugin.keyguard.legacy.keyguard.views.keyguardstyleos5.KeyguardOsView";
     private static final String AOSP_STATUS = "com.android.keyguard.KeyguardStatusView";
+    private static final String STYLE_ROOT = "com.vivo.systemuiplugin.keyguard.time.style.";
+    private static final String AOD_REPO_IMPL =
+            "com.vivo.systemuiplugin.keyguard.aod.data.KeyguardAodRepoImpl";
+    private static final String TRANSITION_STATE =
+            "com.vivo.systemuiplugin.keyguard.aod.data.TransitionState";
+    private static final String AOD_INTERACTOR_IMPL =
+            "com.vivo.systemuiplugin.keyguard.aod.interactor.IntegrationAodInteractorImpl";
+    private static final String BLUR_APPLIER =
+            "com.vivo.systemuiplugin.keyguard.time.material.applier.BlurApplier";
+    private static final String MATERIAL_DELEGATOR =
+            "com.vivo.systemuiplugin.keyguard.blur.VivoMaterialBlurDelegator";
+    private static final String[] AOD_STATE_BINDERS = {
+            "s1.S1StateViewBinder",
+            "s2.S2StateViewBinder",
+            "s3.S3StateViewBinder",
+            "s5.S5StateViewBinder",
+            "s6.S6StateViewBinder",
+            "s7.S7StateViewBinder",
+            "s8.S8StateViewBinder",
+            "s9.S9StateViewBinder",
+            "s10.S10StateViewBinder",
+            "s11.S11StateViewBinder",
+            "s12.S12StateViewBinder",
+    };
 
     private static final AtomicBoolean WATCHING = new AtomicBoolean();
     private static final Set<Class<?>> INSTALLED = Collections.newSetFromMap(new WeakHashMap<Class<?>, Boolean>());
+    private static final Set<ClassLoader> AOD_HOOKED_LOADERS =
+            Collections.newSetFromMap(new WeakHashMap<ClassLoader, Boolean>());
+    private static final ThreadLocal<Object> AOD_RECT_COMPONENT = new ThreadLocal<>();
 
     @Override public void onModuleLoaded(ModuleLoadedParam param) {
         xposed = this;
@@ -96,6 +126,163 @@ public final class HookEntry extends XposedModule {
                 // skip this entry point
             }
         }
+        if (VIVO_KEYGUARD.equals(type.getName())) {
+            installOriginOsAodHooks(type.getClassLoader());
+        }
+    }
+
+    private static void installOriginOsAodHooks(ClassLoader loader) {
+        if (loader == null) return;
+        synchronized (AOD_HOOKED_LOADERS) {
+            if (!AOD_HOOKED_LOADERS.add(loader)) return;
+        }
+        try {
+            Class<?> repo = Class.forName(AOD_REPO_IMPL, false, loader);
+            Class<?> ts = Class.forName(TRANSITION_STATE, false, loader);
+            // OriginOS 6: TransitionState.Companion.stateToStr(int)
+            Object comp = null;
+            Method toStr = null;
+            try {
+                Field compField = ts.getDeclaredField("Companion");
+                compField.setAccessible(true);
+                comp = compField.get(null);
+                if (comp != null) toStr = comp.getClass().getMethod("stateToStr", int.class);
+            } catch (Throwable ignored) { }
+            final Object companion = comp;
+            final Method stateToStr = toStr;
+
+            // OriginOS 7: KeyguardAodRepoImpl.currentTransitionState (TransitionState with isTransitionToAod / isTransitionToKeyguard)
+            Field curStateField = null;
+            Method mToAod = null, mToKeyguard = null;
+            try {
+                curStateField = repo.getDeclaredField("currentTransitionState");
+                curStateField.setAccessible(true);
+            } catch (Throwable ignored) { }
+            try { mToAod = ts.getMethod("isTransitionToAod"); } catch (Throwable ignored) { }
+            try { mToKeyguard = ts.getMethod("isTransitionToKeyguard"); } catch (Throwable ignored) { }
+            final Field fCurState = curStateField;
+            final Method fToAod = mToAod, fToKeyguard = mToKeyguard;
+
+            Hooker aodHook = chain -> {
+                Object res = chain.proceed();
+                try {
+                    Boolean next = null;
+                    List<Object> args = chain.getArgs();
+                    if (stateToStr != null && companion != null
+                            && !args.isEmpty() && args.get(0) instanceof Integer) {
+                        Object sObj = stateToStr.invoke(companion, args.get(0));
+                        String s = sObj instanceof String ? ((String) sObj).toLowerCase(Locale.ROOT) : "";
+                        if (s.equals("aod") || s.equals("keyguard_to_aod")) next = Boolean.TRUE;
+                        else if (s.equals("keyguard") || s.equals("aod_to_keyguard") || s.equals("no_keyguard")) next = Boolean.FALSE;
+                    } else {
+                        Object stateObj = (fCurState != null && chain.getThisObject() != null)
+                                ? fCurState.get(chain.getThisObject()) : null;
+                        if (stateObj != null) {
+                            if (fToAod != null && Boolean.TRUE.equals(fToAod.invoke(stateObj))) next = Boolean.TRUE;
+                            else if (fToKeyguard != null && Boolean.TRUE.equals(fToKeyguard.invoke(stateObj))) next = Boolean.FALSE;
+                        }
+                        if (next == null && !args.isEmpty() && args.get(0) instanceof Integer) {
+                            int st = (Integer) args.get(0);
+                            if (st == 1 || st == 3 || st == 6) next = Boolean.TRUE;
+                            else if (st == 0 || st == 2 || st == 4 || st == 5 || st == 7) next = Boolean.FALSE;
+                        }
+                    }
+                    if (next != null) ClockController.onAodStateChanged(next);
+                } catch (Throwable ignored) { }
+                return res;
+            };
+            interceptMethods(repo, "updateState", aodHook);
+            try { interceptMethods(repo, "updateStateDirect", aodHook); } catch (Throwable ignored) { }
+        } catch (Throwable ignored) { }
+
+        try {
+            Hooker binderHook = chain -> {
+                List<Object> args = chain.getArgs();
+                Object comp = args.isEmpty() ? null : args.get(0);
+                Object prev = AOD_RECT_COMPONENT.get();
+                AOD_RECT_COMPONENT.set(comp);
+                try {
+                    return chain.proceed();
+                } finally {
+                    if (prev == null) AOD_RECT_COMPONENT.remove();
+                    else AOD_RECT_COMPONENT.set(prev);
+                }
+            };
+            for (String rel : AOD_STATE_BINDERS) {
+                try {
+                    Class<?> binder = Class.forName(STYLE_ROOT + rel, false, loader);
+                    for (Method m : binder.getDeclaredMethods()) {
+                        String name = m.getName();
+                        if (Modifier.isAbstract(m.getModifiers())) continue;
+                        if (!(name.startsWith("updateAodPosition")
+                                || name.startsWith("updateOS6TimeRealRect")
+                                || name.startsWith("updateOS7TimeRealRect"))) continue;
+                        Class<?>[] params = m.getParameterTypes();
+                        if (params.length == 2 && (params[1] == boolean.class || params[1] == Boolean.class)) {
+                            intercept(m, binderHook);
+                        }
+                    }
+                } catch (Throwable ignored) { }
+            }
+
+            Class<?> interactorCls = Class.forName(AOD_INTERACTOR_IMPL, false, loader);
+            Hooker rectHook = chain -> {
+                try {
+                    List<Object> args = chain.getArgs();
+                    if (!args.isEmpty() && args.get(0) instanceof Rect) {
+                        Rect trimmed = ClockController.trimAodTimeRect((Rect) args.get(0), AOD_RECT_COMPONENT.get());
+                        if (trimmed != null) {
+                            Object[] next = args.toArray();
+                            next[0] = trimmed;
+                            return chain.proceed(next);
+                        }
+                    }
+                } catch (Throwable t) {
+                    hookError("trim AOD time rect", t);
+                }
+                return chain.proceed();
+            };
+            // OriginOS 6 uses updateOS6TimeRealRect, OriginOS 7 uses updateOS7TimeRealRect
+            for (String methodName : new String[]{"updateOS6TimeRealRect", "updateOS7TimeRealRect"}) {
+                try {
+                    interceptMethods(interactorCls, methodName, rectHook);
+                } catch (Throwable ignored) { }
+            }
+        } catch (Throwable t) {
+            hookError("hook AOD rect trimmer", t);
+        }
+
+        // OriginOS 7 applies Vivo Liquid Glass / Vibrancy blur material to clock TextViews via
+        // BlurApplier / VivoMaterialBlurDelegator, which breaks AnimatedImageDrawable rendering
+        // inside ReplacementSpan (leaving the lock screen clock blank). Clear those effects whenever
+        // OriginOS re-applies material onto an AniClock-owned TextView.
+        try {
+            Hooker materialHook = chain -> {
+                Object res = chain.proceed();
+                try {
+                    for (Object arg : chain.getArgs()) {
+                        if (arg instanceof TextView && ClockController.isTrackedPrimary((TextView) arg)) {
+                            ClockController.clearOriginOsMaterial((TextView) arg);
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) { }
+                return res;
+            };
+            try {
+                Class<?> applier = Class.forName(BLUR_APPLIER, false, loader);
+                interceptMethods(applier, "apply", materialHook);
+            } catch (Throwable ignored) { }
+            try {
+                Class<?> delegator = Class.forName(MATERIAL_DELEGATOR, false, loader);
+                for (String mName : new String[]{
+                        "setMaterial", "setMaterialCustomized", "setLiquidGlassEffect",
+                        "setLiquidGlassRimLightIfNeeded", "setMaterialDamageHardwareLayer",
+                        "updateTimeBlurCustomized", "updateTimeBlurCustomized$default"}) {
+                    try { interceptMethods(delegator, mName, materialHook); } catch (Throwable ignored) { }
+                }
+            } catch (Throwable ignored) { }
+        } catch (Throwable ignored) { }
     }
 
     private static final AtomicBoolean DRAW_HOOKED = new AtomicBoolean(), SET_TEXT_HOOKED = new AtomicBoolean();

@@ -132,6 +132,21 @@ final class DigitSet {
         return files.size();
     }
 
+    /**
+     * Independent slot state sharing the decoded bytes and ink metrics of this set (used so a lock screen's
+     * DOF copy never fights with the base clock over {@link AnimatedImageDrawable} bounds or callbacks).
+     */
+    DigitSet duplicate() {
+        DigitSet copy = new DigitSet(animated);
+        copy.files.putAll(files);
+        copy.ink.putAll(ink);
+        copy.alpha = alpha;
+        copy.tinted = tinted;
+        copy.tintColor = tintColor;
+        copy.filter = filter;
+        return copy;
+    }
+
     private byte[] bytesFor(char c) {
         String f = Digits.fileFor(c);
         if (f == null) return null;
