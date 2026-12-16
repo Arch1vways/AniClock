@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -138,34 +139,6 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private final boolean vendor;
     private final float density;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Drawable.Callback spanCallback = new Drawable.Callback() {
-        @Override public void invalidateDrawable(Drawable who) {
-            TextView primary = basePrimary != null ? basePrimary : (!targets.isEmpty() ? targets.get(0) : null);
-            if (primary != null && primary.isAttachedToWindow()) primary.invalidate();
-        }
-
-        @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
-            main.postAtTime(what, when);
-        }
-
-        @Override public void unscheduleDrawable(Drawable who, Runnable what) {
-            main.removeCallbacks(what);
-        }
-    };
-    private final Drawable.Callback dofSpanCallback = new Drawable.Callback() {
-        @Override public void invalidateDrawable(Drawable who) {
-            TextView primary = dofPrimary;
-            if (primary != null && primary.isAttachedToWindow()) primary.invalidate();
-        }
-
-        @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
-            main.postAtTime(what, when);
-        }
-
-        @Override public void unscheduleDrawable(Drawable who, Runnable what) {
-            main.removeCallbacks(what);
-        }
-    };
     private final Runnable tick = () -> guard(this::tick);
     private final Runnable onConfig = () -> guard(this::onConfig);
     private final Runnable layoutScan = () -> guard(() -> refresh(true));
@@ -183,14 +156,13 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private final ViewTreeObserver.OnGlobalLayoutListener onLayout = () -> guard(this::onLayout);
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
-            if (!Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
-                beginTransitionScan();
-            }
-            main.post(tick);     // screen on/off, unlock: start/stop the animation right away
+            beginTransitionScan();
+            main.post(tick);     // screen on/off, unlock: scan AOD/lock layers & start/stop animation right away
         }
     };
     private final List<TextView> targets = new ArrayList<>();
-    private TextView basePrimary, dofPrimary;
+    /** One primary TextView per discovered clock layer (base, DOF time_container_deep, AOD container, etc.). */
+    private final List<TextView> primaries = new ArrayList<>();
     private final List<View> dates = new ArrayList<>();
     private final WeakHashMap<View, Float> savedAlpha = new WeakHashMap<>();
     /** Draw hook mode: the dates of this lock screen are not drawn while this is true. */
@@ -208,7 +180,9 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     private final RectF clockBounds = new RectF();
     private ViewTreeObserver observer;
     private String kind = "";
-    private DigitSet set, dofSet;
+    private DigitSet set;
+    /** Independent duplicated DigitSets for 2nd, 3rd, ... clock layers (e.g. DOF / AOD containers). */
+    private final List<DigitSet> extraSets = new ArrayList<>();
     private int setStyle = -1;
     private int loadGeneration;
     private boolean attached, active, loadFailed, receiverOn;
@@ -255,6 +229,26 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
 
     static int loadedGlyphs() {
         return loadedGlyphs;
+    }
+
+    /** Immediately rescans all attached lock-screen hosts (e.g. after OriginOS inflates DOF/AOD clock layers). */
+    static void rescanAll() {
+        if (broken) return;
+        List<ClockController> controllers;
+        synchronized (HOSTS) {
+            controllers = new ArrayList<>(HOSTS.values());
+        }
+        for (ClockController c : controllers) {
+            if (c == null || !c.attached) continue;
+            Runnable task = () -> c.guard(() -> {
+                c.scanBeforeDraw = true;
+                c.widgetsDirty = true;
+                c.refresh(true);
+                c.host.invalidate();
+            });
+            if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+            else c.main.post(task);
+        }
     }
 
     // ------------------------------------------------------------------ fail-safe
@@ -312,10 +306,45 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
             set.release();
             set = null;
         }
-        if (dofSet != null) {
-            dofSet.release();
-            dofSet = null;
+        releaseExtraSets();
+    }
+
+    private void releaseExtraSets() {
+        for (int i = 0; i < extraSets.size(); i++) {
+            extraSets.get(i).release();
         }
+        extraSets.clear();
+    }
+
+    private Drawable.Callback callbackForPrimary(final int index) {
+        return new Drawable.Callback() {
+            @Override public void invalidateDrawable(Drawable who) {
+                TextView primary = index < primaries.size() ? primaries.get(index) : null;
+                if (primary != null && primary.isAttachedToWindow()) primary.invalidate();
+            }
+
+            @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
+                main.postAtTime(what, when);
+            }
+
+            @Override public void unscheduleDrawable(Drawable who, Runnable what) {
+                main.removeCallbacks(what);
+            }
+        };
+    }
+
+    private DigitSet digitSetForPrimary(int index, Config cfg) {
+        if (index <= 0 || set == null) return set;
+        if (!set.isComplete()) return set;
+        while (extraSets.size() < index) {
+            DigitSet dup = set.duplicate();
+            if (dup == null) return set;
+            dup.setCallback(callbackForPrimary(extraSets.size() + 1));
+            dup.setTint(cfg.tint, cfg.tintColor);
+            dup.setRunning(active && host.isShown() && interactive());
+            extraSets.add(dup);
+        }
+        return extraSets.get(index - 1);
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -395,11 +424,12 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         }
         if (set != null) {
             set.setTint(cfg.tint, cfg.tintColor);
-            set.setRunning(active && shown && awake);
+            set.setRunning(active && shown && awake && !primaries.isEmpty());
         }
-        if (dofSet != null) {
-            dofSet.setTint(cfg.tint, cfg.tintColor);
-            dofSet.setRunning(active && shown && awake && dofPrimary != null);
+        for (int i = 0; i < extraSets.size(); i++) {
+            DigitSet ds = extraSets.get(i);
+            ds.setTint(cfg.tint, cfg.tintColor);
+            ds.setRunning(active && shown && awake && (i + 1) < primaries.size());
         }
     }
 
@@ -500,13 +530,11 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
                     return;
                 }
                 if (set != null) set.release();
-                if (dofSet != null) dofSet.release();
+                releaseExtraSets();
                 set = result;
-                dofSet = result.isComplete() ? result.duplicate() : null;
                 loadFailed = false;
                 loadedGlyphs = result.size();
-                set.setCallback(spanCallback);
-                if (dofSet != null) dofSet.setCallback(dofSpanCallback);
+                set.setCallback(callbackForPrimary(0));
                 tick();
                 applyAllSpans(ConfigStore.get(), true);
             }));
@@ -526,32 +554,65 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
 
     // ------------------------------------------------------------------ detection
 
+    private static final class LayerBucket {
+        final List<TextView> times = new ArrayList<>();
+        final List<TextView> digits = new ArrayList<>();
+    }
+
     private void scan(Config cfg) {
-        List<TextView> baseTimes = new ArrayList<>(), baseDigits = new ArrayList<>();
-        List<TextView> dofTimes = new ArrayList<>(), dofDigits = new ArrayList<>();
-        walk(host, 0, false, baseTimes, baseDigits, dofTimes, dofDigits);
+        Map<View, LayerBucket> buckets = new LinkedHashMap<>();
+        walk(host, 0, false, buckets);
 
-        List<TextView> baseFound = new ArrayList<>(), dofFound = new ArrayList<>();
-        String baseKind = pickLayer(baseTimes, baseDigits, baseFound);
-        String dofKind = pickLayer(dofTimes, dofDigits, dofFound);
+        List<List<TextView>> visibleBaseLayers = new ArrayList<>();
+        List<List<TextView>> otherLayers = new ArrayList<>();
+        List<TextView> orphanDigits = new ArrayList<>();
+        String foundKind = "";
 
-        List<TextView> found = new ArrayList<>(baseFound.size() + dofFound.size());
-        found.addAll(baseFound);
-        found.addAll(dofFound);
-        TextView nextBasePrimary = baseFound.isEmpty() ? null : baseFound.get(0);
-        TextView nextDofPrimary = dofFound.isEmpty() ? null : dofFound.get(0);
-        String foundKind = !baseKind.isEmpty() ? baseKind : dofKind;
+        for (LayerBucket bucket : buckets.values()) {
+            List<TextView> layerFound = new ArrayList<>();
+            String layerKind = pickLayer(bucket.times, bucket.digits, layerFound);
+            if (!layerFound.isEmpty()) {
+                if (foundKind.isEmpty()) foundKind = layerKind;
+                TextView primary = layerFound.get(0);
+                if (primary.isShown() && effectiveAlpha(primary) > 0.01f && !isUnderDofOrAod(primary)) {
+                    visibleBaseLayers.add(layerFound);
+                } else {
+                    otherLayers.add(layerFound);
+                }
+            } else if (bucket.times.isEmpty()) {
+                orphanDigits.addAll(bucket.digits);
+            }
+        }
+
+        if (visibleBaseLayers.isEmpty() && otherLayers.isEmpty() && orphanDigits.size() >= 2) {
+            List<TextView> fallback = new ArrayList<>();
+            String fallbackKind = pickLayer(java.util.Collections.emptyList(), orphanDigits, fallback);
+            if (!fallback.isEmpty()) {
+                foundKind = fallbackKind;
+                visibleBaseLayers.add(fallback);
+            }
+        }
+
+        List<TextView> found = new ArrayList<>();
+        List<TextView> nextPrimaries = new ArrayList<>();
+        for (List<TextView> layer : visibleBaseLayers) {
+            nextPrimaries.add(layer.get(0));
+            found.addAll(layer);
+        }
+        for (List<TextView> layer : otherLayers) {
+            nextPrimaries.add(layer.get(0));
+            found.addAll(layer);
+        }
 
         int missLimit = SystemClock.uptimeMillis() < transitionScanUntil ? Integer.MAX_VALUE : MISSES_BEFORE_RELEASE;
         if (found.isEmpty() && !targets.isEmpty() && ++misses < missLimit && stillThere()) {
             return;    // e.g. the clock text is being animated; keep it hidden for now
         }
         if (!found.isEmpty()) misses = 0;
-        if (!found.equals(targets) || nextBasePrimary != basePrimary || nextDofPrimary != dofPrimary) {
+        if (!found.equals(targets) || !nextPrimaries.equals(primaries)) {
             releaseClock();     // the dates are sorted out by updateDates below
             targets.addAll(found);
-            basePrimary = nextBasePrimary;
-            dofPrimary = nextDofPrimary;
+            primaries.addAll(nextPrimaries);
             kind = foundKind;
             claim(targets);
             synchronized (TRACKED) {
@@ -564,12 +625,12 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         diagnostics = describe();
     }
 
-    /** Picks the primary and partner clock views within a single layer (base or DOF). */
+    /** Picks the primary and partner clock views within a single layer container. */
     private String pickLayer(List<TextView> times, List<TextView> digits, List<TextView> out) {
         TextView best = null;
         boolean bestVisible = false;
         for (TextView t : times) {
-            boolean vis = effectiveAlpha(t) > 0.01f;
+            boolean vis = t.isShown() && effectiveAlpha(t) > 0.01f;
             if (best == null || (vis && !bestVisible) || (vis == bestVisible && t.getTextSize() > best.getTextSize())) {
                 best = t;
                 bestVisible = vis;
@@ -577,12 +638,15 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         }
         if (best != null) {
             out.add(best);
+            for (TextView t : times) {
+                if (t != best) out.add(t);
+            }
             return KIND_TIME;
         }
         if (digits.size() >= 2) {
             List<TextView> pool = new ArrayList<>(digits.size());
             for (TextView t : digits) {
-                if (effectiveAlpha(t) > 0.01f) pool.add(t);
+                if (t.isShown() && effectiveAlpha(t) > 0.01f) pool.add(t);
             }
             if (pool.size() < 2) pool = digits;
             float max = 0;
@@ -613,6 +677,39 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         return "time_container_deep".equals(id) || id.endsWith("_dof") || id.contains("container_deep");
     }
 
+    private static boolean isClockLayerBoundary(View v) {
+        if (isDofContainer(v)) return true;
+        String id = idName(v).toLowerCase(Locale.ROOT);
+        if ("time_view".equals(id) || "time_container".equals(id)
+                || "cl_keyguard_time".equals(id) || "keyguard_clock_container".equals(id)
+                || "aod_content_bottom".equals(id) || "aod_content_top".equals(id)) {
+            return true;
+        }
+        String cls = v.getClass().getSimpleName();
+        return "TimeContainer".equals(cls) || "AodKeyguardViewContainer".equals(cls);
+    }
+
+    private View clockLayerKey(TextView t) {
+        ViewParent p = t.getParent();
+        while (p instanceof View && p != host) {
+            View cur = (View) p;
+            if (isClockLayerBoundary(cur)) return cur;
+            p = cur.getParent();
+        }
+        ViewParent direct = t.getParent();
+        return direct instanceof View ? (View) direct : host;
+    }
+
+    private boolean isUnderDofOrAod(View v) {
+        View cur = v;
+        while (cur != null && cur != host) {
+            if (isDofContainer(cur) || isAodView(cur)) return true;
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return false;
+    }
+
     private static boolean matchesTime(CharSequence s) {
         return TIME.matcher(s).matches() || STACKED_TIME.matcher(s).matches();
     }
@@ -622,44 +719,56 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         return true;
     }
 
-    private void walk(View v, int depth, boolean inDof,
-            List<TextView> baseTimes, List<TextView> baseDigits,
-            List<TextView> dofTimes, List<TextView> dofDigits) {
-        if (v.getVisibility() != View.VISIBLE || depth > 40) return;
+    private void walk(View v, int depth, boolean allowInvisible, Map<View, LayerBucket> buckets) {
+        int vis = v.getVisibility();
+        if (vis == View.GONE || depth > 40) return;
+        boolean preStyleLayer = v != host && (isDofContainer(v) || isAodView(v));
+        if (vis != View.VISIBLE && !allowInvisible && !preStyleLayer) return;
         if (v != host && claimedByOther(v)) return;
         if (isNotification(v)) return;
-        boolean dof = inDof || (v != host && isDofContainer(v));
+        boolean nextAllowInvisible = allowInvisible || preStyleLayer;
         if (v instanceof TextView) {
             TextView t = (TextView) v;
             CharSequence raw = t.getText();
             CharSequence s = raw instanceof Spanned ? originalSource(raw) : raw;
             if (s != null && s.length() <= 16 && t.getTextSize() / density >= MIN_TEXT_DP) {
-                List<TextView> times = dof ? dofTimes : baseTimes;
-                List<TextView> digits = dof ? dofDigits : baseDigits;
-                if (matchesTime(s)) times.add(t);
-                else if (DIGITS.matcher(s).matches()) digits.add(t);
+                boolean isTime = matchesTime(s);
+                boolean isDigits = !isTime && DIGITS.matcher(s).matches();
+                if (isTime || isDigits) {
+                    View key = clockLayerKey(t);
+                    LayerBucket bucket = buckets.get(key);
+                    if (bucket == null) {
+                        bucket = new LayerBucket();
+                        buckets.put(key, bucket);
+                    }
+                    if (isTime) bucket.times.add(t);
+                    else bucket.digits.add(t);
+                }
             }
             return;
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
-                walk(g.getChildAt(i), depth + 1, dof, baseTimes, baseDigits, dofTimes, dofDigits);
+                walk(g.getChildAt(i), depth + 1, nextAllowInvisible, buckets);
             }
         }
     }
 
     private TextView activePrimary() {
-        if (basePrimary != null && basePrimary.isAttachedToWindow()
-                && basePrimary.getVisibility() == View.VISIBLE && effectiveAlpha(basePrimary) > 0.01f) {
-            return basePrimary;
+        for (int i = 0; i < primaries.size(); i++) {
+            TextView p = primaries.get(i);
+            if (p.isAttachedToWindow() && p.isShown() && effectiveAlpha(p) > 0.01f && !isUnderDofOrAod(p)) {
+                return p;
+            }
         }
-        if (dofPrimary != null && dofPrimary.isAttachedToWindow()
-                && dofPrimary.getVisibility() == View.VISIBLE && effectiveAlpha(dofPrimary) > 0.01f) {
-            return dofPrimary;
+        for (int i = 0; i < primaries.size(); i++) {
+            TextView p = primaries.get(i);
+            if (p.isAttachedToWindow() && p.isShown() && effectiveAlpha(p) > 0.01f) {
+                return p;
+            }
         }
-        if (basePrimary != null) return basePrimary;
-        if (dofPrimary != null) return dofPrimary;
+        if (!primaries.isEmpty()) return primaries.get(0);
         return targets.isEmpty() ? null : targets.get(0);
     }
 
@@ -673,10 +782,19 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         if (!targets.isEmpty()) {      // also find shown dates so they can follow the animated clock
             RectF clock = null;
             for (View v : targets) {
+                if (!v.isShown() || effectiveAlpha(v) <= 0.01f) continue;
                 tmp.set(0, 0, v.getWidth(), v.getHeight());
                 if (!mapToHost(v, tmp)) continue;
                 if (clock == null) clock = new RectF(tmp);
                 else clock.union(tmp);
+            }
+            if (clock == null) {
+                for (View v : targets) {
+                    tmp.set(0, 0, v.getWidth(), v.getHeight());
+                    if (!mapToHost(v, tmp)) continue;
+                    if (clock == null) clock = new RectF(tmp);
+                    else clock.union(tmp);
+                }
             }
             if (clock != null && clock.height() > 0) findDates(host, 0, clock, Calendar.getInstance(), next, near);
         }
@@ -841,7 +959,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
      * text, or a view whose class or id says "date" (also custom views that draw the text themselves).
      */
     private void findDates(View v, int depth, RectF clock, Calendar now, List<View> out, List<String> near) {
-        if (v.getVisibility() != View.VISIBLE || depth > 40 || out.size() >= 3) return;
+        if (v.getVisibility() != View.VISIBLE || depth > 40 || out.size() >= 6) return;
         if (v != host && claimedByOther(v)) return;
         if (isNotification(v)) return;
         if (v instanceof TextView && targets.contains(v)) return;
@@ -1011,8 +1129,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         if (!targets.isEmpty()) diagnostics = "";
         releasePushed();
         targets.clear();
-        basePrimary = null;
-        dofPrimary = null;
+        primaries.clear();
         misses = 0;
         kind = "";
         active = false;
@@ -1098,18 +1215,21 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
     static void onAodStateChanged(boolean aod) {
         if (inAod == aod) return;
         inAod = aod;
-        if (!inAod) {
-            List<ClockController> controllers;
-            synchronized (HOSTS) {
-                controllers = new ArrayList<>(HOSTS.values());
-            }
-            for (ClockController c : controllers) {
-                if (c == null || !c.attached) continue;
-                c.main.post(() -> c.guard(() -> {
-                    c.widgetsDirty = true;
-                    c.updateWidgetPush();
-                }));
-            }
+        List<ClockController> controllers;
+        synchronized (HOSTS) {
+            controllers = new ArrayList<>(HOSTS.values());
+        }
+        for (ClockController c : controllers) {
+            if (c == null || !c.attached) continue;
+            Runnable task = () -> c.guard(() -> {
+                c.widgetsDirty = true;
+                c.scanBeforeDraw = true;
+                c.refresh(true);
+                c.beginTransitionScan();
+                if (!inAod) c.updateWidgetPush();
+            });
+            if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+            else c.main.post(task);
         }
     }
 
@@ -1466,7 +1586,7 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         synchronized (TRACKED) {
             c = TRACKED.get(view);
         }
-        return c != null && c.attached && c.active && (view == c.basePrimary || view == c.dofPrimary);
+        return c != null && c.attached && c.active && c.primaries.contains(view);
     }
 
     /**
@@ -1512,9 +1632,9 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
                 return;
             }
             Config cfg = ConfigStore.get();
-            boolean isBase = view == c.basePrimary;
-            boolean isDof = view == c.dofPrimary;
-            c.applySpansToView(view, cfg, isBase || isDof, isDof, false);
+            c.text = c.timeText(cfg);
+            int primaryIndex = c.primaries.indexOf(view);
+            c.applySpansToView(view, cfg, primaryIndex >= 0, primaryIndex, false);
         });
     }
 
@@ -1523,18 +1643,17 @@ final class ClockController implements View.OnAttachStateChangeListener, ViewTre
         if (text.isEmpty()) text = timeText(cfg);
         for (int i = 0; i < targets.size(); i++) {
             TextView v = targets.get(i);
-            boolean isBase = v == basePrimary;
-            boolean isDof = v == dofPrimary;
-            applySpansToView(v, cfg, isBase || isDof, isDof, force);
+            int primaryIndex = primaries.indexOf(v);
+            applySpansToView(v, cfg, primaryIndex >= 0, primaryIndex, force);
         }
     }
 
-    private void applySpansToView(TextView view, Config cfg, boolean primary, boolean dofLayer, boolean force) {
+    private void applySpansToView(TextView view, Config cfg, boolean primary, int primaryIndex, boolean force) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post(() -> applySpansToView(view, cfg, primary, dofLayer, force));
+            main.post(() -> applySpansToView(view, cfg, primary, primaryIndex, force));
             return;
         }
-        DigitSet activeSet = dofLayer && dofSet != null ? dofSet : set;
+        DigitSet activeSet = primary ? digitSetForPrimary(primaryIndex, cfg) : set;
         if (activeSet == null || !view.isAttachedToWindow()) return;
         if (primary) clearOriginOsMaterial(view);
         CharSequence current = view.getText();

@@ -36,6 +36,7 @@ public final class HookEntry extends XposedModule {
             "com.vivo.systemuiplugin.keyguard.legacy.keyguard.views.keyguardstyleos5.KeyguardOsView";
     private static final String AOSP_STATUS = "com.android.keyguard.KeyguardStatusView";
     private static final String STYLE_ROOT = "com.vivo.systemuiplugin.keyguard.time.style.";
+    private static final String TIME_COMPONENT = STYLE_ROOT + "TimeComponent";
     private static final String AOD_REPO_IMPL =
             "com.vivo.systemuiplugin.keyguard.aod.data.KeyguardAodRepoImpl";
     private static final String TRANSITION_STATE =
@@ -251,6 +252,20 @@ public final class HookEntry extends XposedModule {
         } catch (Throwable t) {
             hookError("hook AOD rect trimmer", t);
         }
+
+        // Catch dynamically inflated DOF clock layers (time_container_deep / timeViewDof) before their
+        // first AOD or depth-effect frame so stock digits never draw on top of AniClock.
+        try {
+            Class<?> tc = Class.forName(TIME_COMPONENT, false, loader);
+            Hooker dofInflateHook = chain -> {
+                Object res = chain.proceed();
+                try { ClockController.rescanAll(); } catch (Throwable ignored) { }
+                return res;
+            };
+            for (String mName : new String[]{"loadDof", "initDofView", "setTimeViewDof", "load", "onStartedGoingToSleep"}) {
+                try { interceptMethods(tc, mName, dofInflateHook); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
 
         // OriginOS 7 applies Vivo Liquid Glass / Vibrancy blur material to clock TextViews via
         // BlurApplier / VivoMaterialBlurDelegator, which breaks AnimatedImageDrawable rendering

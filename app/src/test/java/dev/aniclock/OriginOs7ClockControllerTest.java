@@ -168,6 +168,91 @@ public final class OriginOs7ClockControllerTest {
         a.getWindowManager().removeViewImmediate(a.getWindow().getDecorView());
     }
 
+    @Test public void originOs6IntegrationAodReplacesDynamicallyAddedDofClock() throws Exception {
+        ClockController.modulePath = TestGifs.fakeApk(tmp.getRoot()).getPath();
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        shadowOf(a.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
+        ConfigStore.ensure(a);
+        ConfigStore.update(a, new dev.aniclock.Config());
+
+        FrameLayout host = new FrameLayout(a);
+        TimeContainer baseTimeContainer = new TimeContainer(a);
+        FakeVivoMaterialTextView baseHour = clockView(a, "06:10");
+        baseTimeContainer.addView(baseHour);
+        host.addView(baseTimeContainer);
+        a.setContentView(host);
+        ShadowLooper.idleMainLooper();
+
+        ClockController.attach(host, true);
+        AppTest.waitFor(() -> hasNonZeroReplacementSpan(baseHour));
+
+        // Entering Integration AOD inflates/shows time_container_deep above time_container.
+        TimeContainer dofTimeContainer = new TimeContainer(a);
+        FakeVivoMaterialTextView dofHour = clockView(a, "06:10");
+        dofTimeContainer.addView(dofHour);
+        host.addView(dofTimeContainer);
+        ClockController.rescanAll();
+        ClockController.onAodStateChanged(true);
+        ShadowLooper.idleMainLooper();
+
+        try {
+            assertTrue("base hour keeps AniSpan in AOD", hasNonZeroReplacementSpan(baseHour));
+            assertTrue("DOF hour gets AniSpan in AOD instead of stock text", hasNonZeroReplacementSpan(dofHour));
+            assertTrue("DOF hour tracked as primary", ClockController.isTrackedPrimary(dofHour));
+        } finally {
+            ClockController.onAodStateChanged(false);
+            a.getWindowManager().removeViewImmediate(a.getWindow().getDecorView());
+        }
+    }
+
+    @Test public void invisibleAodContainerAndUnnamedSecondClockAreBothStyled() throws Exception {
+        ClockController.modulePath = TestGifs.fakeApk(tmp.getRoot()).getPath();
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        shadowOf(a.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
+        ConfigStore.ensure(a);
+        ConfigStore.update(a, new dev.aniclock.Config());
+
+        FrameLayout host = new FrameLayout(a);
+        LinearLayout firstUnnamed = new LinearLayout(a);
+        FakeVivoMaterialTextView firstClock = clockView(a, "06:10");
+        firstUnnamed.addView(firstClock);
+
+        LinearLayout secondUnnamed = new LinearLayout(a);
+        FakeVivoMaterialTextView secondClock = clockView(a, "06:10");
+        secondUnnamed.addView(secondClock);
+
+        AodKeyguardViewContainer aodContainer = new AodKeyguardViewContainer(a);
+        aodContainer.setVisibility(View.INVISIBLE);
+        LinearLayout aodTimeRow = new LinearLayout(a);
+        FakeVivoMaterialTextView d0 = clockView(a, "0");
+        FakeVivoMaterialTextView d1 = clockView(a, "6");
+        FakeVivoMaterialTextView d2 = clockView(a, "1");
+        FakeVivoMaterialTextView d3 = clockView(a, "0");
+        aodTimeRow.addView(d0);
+        aodTimeRow.addView(d1);
+        aodTimeRow.addView(d2);
+        aodTimeRow.addView(d3);
+        aodContainer.addView(aodTimeRow);
+
+        host.addView(firstUnnamed);
+        host.addView(secondUnnamed);
+        host.addView(aodContainer);
+        a.setContentView(host);
+        ShadowLooper.idleMainLooper();
+
+        ClockController.attach(host, true);
+        AppTest.waitFor(() -> hasNonZeroReplacementSpan(firstClock) && hasNonZeroReplacementSpan(secondClock));
+
+        assertTrue("first unnamed TIME clock gets AniSpan", hasNonZeroReplacementSpan(firstClock));
+        assertTrue("second unnamed TIME clock gets AniSpan", hasNonZeroReplacementSpan(secondClock));
+        assertTrue("pre-styled INVISIBLE AOD container primary gets AniSpan", hasNonZeroReplacementSpan(d0));
+        assertTrue("pre-styled INVISIBLE AOD digit 1 blanked", hasZeroReplacementSpan(d1));
+        assertTrue("pre-styled INVISIBLE AOD digit 2 blanked", hasZeroReplacementSpan(d2));
+        assertTrue("pre-styled INVISIBLE AOD digit 3 blanked", hasZeroReplacementSpan(d3));
+
+        a.getWindowManager().removeViewImmediate(a.getWindow().getDecorView());
+    }
+
     private static FakeVivoMaterialTextView clockView(Context c, String text) {
         FakeVivoMaterialTextView tv = new FakeVivoMaterialTextView(c);
         tv.setText(text);
@@ -208,5 +293,13 @@ public final class OriginOs7ClockControllerTest {
 
     private static final class WidgetContainer extends FrameLayout {
         WidgetContainer(Context context) { super(context); }
+    }
+
+    private static final class TimeContainer extends FrameLayout {
+        TimeContainer(Context context) { super(context); }
+    }
+
+    private static final class AodKeyguardViewContainer extends FrameLayout {
+        AodKeyguardViewContainer(Context context) { super(context); }
     }
 }

@@ -45,4 +45,6 @@
     <string name="reset_title">Reset settings?</string>
     <string name="reset_message">All settings go back to their defaults</string>
     <string name="reset_confirm">Reset</string>
+    <string name="widget_label">AniClock</string>
+    <string name="widget_description">Matches your AniClock lock screen clock style, format, size, spacing and color</string>
 </resources>

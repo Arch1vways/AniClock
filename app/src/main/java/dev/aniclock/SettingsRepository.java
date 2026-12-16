@@ -49,15 +49,21 @@ final class SettingsRepository {
         this.main = main;
     }
 
-    Config load() {
-        String saved = prefs().getString(KEY, null);
-        return saved != null ? Config.parse(saved) : Config.read(context.getContentResolver());
+    static Config loadConfig(Context context) {
+        Context app = context.getApplicationContext();
+        String saved = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null);
+        return saved != null ? Config.parse(saved) : Config.read(app.getContentResolver());
     }
 
-    /** Persists locally, then hands the settings to System UI. */
+    Config load() {
+        return loadConfig(context);
+    }
+
+    /** Persists locally, refreshes home widgets, then hands the settings to System UI. */
     void save(Config cfg, Callback callback) {
         String serialized = cfg.serialize();
         prefs().edit().putString(KEY, serialized).apply();
+        AniClockWidgetProvider.notifyConfigChanged(context);
         deliver(serialized, callback);
     }
 

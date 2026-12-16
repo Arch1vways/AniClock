@@ -45,4 +45,6 @@
     <string name="reset_title">Сбросить настройки?</string>
     <string name="reset_message">Все настройки вернутся к значениям по умолчанию</string>
     <string name="reset_confirm">Сбросить</string>
+    <string name="widget_label">AniClock</string>
+    <string name="widget_description">Повторяет стиль, формат, размер, отступы и цвет часов AniClock с экрана блокировки</string>
 </resources>
